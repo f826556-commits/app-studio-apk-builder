@@ -1,0 +1,96 @@
+name: Self-Healing Android APK Builder
+
+on:
+  push:
+    branches: [ main, "build-*" ]
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Output APK name (without .apk)'
+        required: false
+        default: 'app-studio-debug'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Pre-build Static Verification & Auto-Fix
+        run: python3 scripts/auto_fix_android.py --precheck
+
+      - name: Self-Healing Gradle APK Build (up to 3 attempts)
+        id: build_step
+        shell: bash
+        run: |
+          set -o pipefail
+          MAX_ATTEMPTS=3
+          for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+            echo "=== Build Attempt $ATTEMPT / $MAX_ATTEMPTS ==="
+            if gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee "build-attempt-$ATTEMPT.log"; then
+              echo "SUCCESS on attempt $ATTEMPT!"
+              echo "result=success" >> "$GITHUB_OUTPUT"
+              echo "attempts=$ATTEMPT" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Build failed on attempt $ATTEMPT. Running self-healing auto-fixer..."
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              python3 scripts/auto_fix_android.py --log "build-attempt-$ATTEMPT.log" || true
+            fi
+          done
+          echo "FAILED after $MAX_ATTEMPTS attempts."
+          echo "result=failed" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Locate & Rename APK
+        id: apk_info
+        shell: bash
+        run: |
+          APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "No APK output found!"
+            exit 1
+          fi
+          RAW_NAME="${{ github.event.inputs.app_name || 'app-studio-debug' }}"
+          SAFE_NAME=$(echo "$RAW_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g' | sed 's/^-*//;s/-*$//')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="app-studio-debug"
+          OUT_APK="dist-apk/${SAFE_NAME}.apk"
+          mkdir -p dist-apk
+          cp "$APK_FILE" "$OUT_APK"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${SAFE_NAME}.apk" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk_info.outputs.apk_name }}
+          path: ${{ steps.apk_info.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish Direct Release Download Link
+        uses: softprops/action-gh-release@v2
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'build-') || github.ref_name == 'main'
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: "App Studio APK #${{ github.run_number }} (${{ steps.apk_info.outputs.apk_name }})"
+          body: "Automatically compiled by App Studio Self-Healing Cloud Builder (attempts: ${{ steps.build_step.outputs.attempts }})."
+          files: ${{ steps.apk_info.outputs.apk_path }}
